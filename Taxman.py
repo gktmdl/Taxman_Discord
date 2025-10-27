@@ -6,13 +6,9 @@ intents.message_content = True  # Enable the message content intent
 
 client = discord.Client(intents=intents)
 
-def get_token():
-    token = 'token'
-    # whatever get token
-    return token
+token_file = open("C:/Users/이하승/Desktop/tokens/Taxman_token.txt")
 
-
-token = get_token()
+token = token_file.read().strip()
 
 memberids = {}
 idIdxLast = 0
