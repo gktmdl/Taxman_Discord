@@ -1,0 +1,7 @@
+services:
+  Taxman:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: taxman
+    restart: unless-stopped
