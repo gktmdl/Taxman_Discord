@@ -10,4 +10,4 @@ RUN uv pip install --system --no-cache -r pyproject.toml
 
 COPY . .
 
-CMD ["python", "main.py"]
+CMD ["python", "Taxman.py"]

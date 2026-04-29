@@ -1,7 +1,9 @@
 services:
-  Taxman:
+  taxman:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: taxman
     restart: unless-stopped
+    env_file:
+      - .apikey
