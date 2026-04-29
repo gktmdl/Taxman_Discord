@@ -1,568 +1,1394 @@
-import discord
+import calendar
+import os
 import re
-from datetime import datetime, date, timedelta
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import discord
+from discord.ext import commands
+
 
 intents = discord.Intents.default()
-intents.message_content = True  # 메시지 본문 읽기 권한 활성화
+intents.message_content = True
 
-client = discord.Client(intents=intents)
+bot = commands.Bot(command_prefix="t!", intents=intents, help_command=None)
 
-with open("C:/Users/이하승/Desktop/API Keys/Taxman.txt", encoding="utf-8") as token_file:
-    token = token_file.read().strip()
-
-COMMAND_PREFIX = "t!"
-
-# 회계 태그 저장소 예시: [{'고깃집': {'ABC': 15600, 'BCD': 7800}}]
-Accounting_List = []
-
-# 구독 태그 저장소 예시: [{'넷플릭스': {'members': {'ABC': 7500, 'BCD': 7500}, 'cycle_days': 30, 'cycle_label': '매월', 'start_date': '2026-02-01'}}]
-Subscribing_List = []
-
-# 회계 결제 상태 저장소 (태그별 결제자 집합)
-Accounting_Paid = {}
-
-# 구독 결제 상태 저장소 (태그별 회차별 결제자 집합)
-# 예시: {'넷플릭스': {'2026-02-01': {'ABC'}}}
-Subscribing_Paid = {}
+_original_add_command = bot.add_command
 
 
-def _mention_id_list(text):
-    # 본문에서 멘션 ID를 순서대로 추출
-    return [int(match.group(1)) for match in re.finditer(r"<@!?(\d+)>", text)]
+def _safe_add_command(command):
+    if bot.get_command(command.name) is not None:
+        return command
+    return _original_add_command(command)
 
 
-def _get_member_name(message, member_id):
-    # 길드의 표시명(닉네임)을 우선 사용
-    if message.guild is not None:
-        member = message.guild.get_member(member_id)
-        if member is not None:
-            return member.display_name
+bot.add_command = _safe_add_command
 
-    for user in message.mentions:
-        if user.id == member_id:
-            return user.display_name
+Accounting_List = {}
+Subscribing_List = {}
+resolved_user_cache = {}
 
-    return str(member_id)
+DATE_FORMAT = "%Y-%m-%d"
+TEXT_LIMIT = 1800
+ACCOUNTING_KEYWORDS = {"회계", "accounting", "account"}
+SUBSCRIPTION_KEYWORDS = {"구독", "subs", "subscription", "sub"}
 
-
-def _parse_member_names(message, text):
-    # 멘션 목록을 사용자 표시명 목록으로 변환 (최소 1명 필요)
-    member_ids = _mention_id_list(text)
-    if not member_ids:
-        return []
-
-    member_names = []
-    for member_id in member_ids:
-        member_name = _get_member_name(message, member_id)
-        if member_name not in member_names:
-            member_names.append(member_name)
-    return member_names
+TAG_PATTERN = re.compile(r"^(.+?)\s*:\s*(.+)$", re.DOTALL)
+TAG_PAIR_PATTERN = re.compile(r"<@!?(\d+)>\s*([\d,]+)\s*원?")
+SUBS_PATTERN = re.compile(r"^(.+?)\s+(\d{4}-\d{2}-\d{2})\s+(\d+[dDmM])\s+(.+)$", re.DOTALL)
+MENTION_PATTERN = re.compile(r"<@!?(\d+)>")
+CYCLE_PATTERN = re.compile(r"^(\d+)([dm])$")
 
 
-def _upsert_accounting_tag(tag_name, member_amounts):
-    # 회계 태그를 추가 또는 수정하고 결제 상태를 초기화
-    for entry in Accounting_List:
-        if tag_name in entry:
-            entry[tag_name] = member_amounts
-            Accounting_Paid[tag_name] = set()
-            return
-
-    Accounting_List.append({tag_name: member_amounts})
-    Accounting_Paid[tag_name] = set()
+class InputError(Exception):
+    pass
 
 
-def _upsert_subs_tag(tag_name, subs_data):
-    # 구독 태그를 추가 또는 수정하고 해당 태그 결제 상태를 초기화
-    for entry in Subscribing_List:
-        if tag_name in entry:
-            entry[tag_name] = subs_data
-            Subscribing_Paid[tag_name] = {}
-            return
-
-    Subscribing_List.append({tag_name: subs_data})
-    Subscribing_Paid[tag_name] = {}
+def format_amount(amount):
+    return f"{amount:,}원"
 
 
-def _find_tag(data_list, tag_name):
-    # 태그명으로 저장된 항목 검색
-    for entry in data_list:
-        if tag_name in entry:
-            return entry[tag_name]
-    return None
+def format_date(value):
+    return value.strftime(DATE_FORMAT)
 
 
-def _parse_amount(text):
-    # 금액 문자열(예: 15,600원)에서 정수 금액 추출
-    match = re.search(r"(\d[\d,]*)\s*원?", text)
+def parse_currency_text(text):
+    cleaned_text = text.replace(",", "").replace("원", "").strip()
+    if not re.fullmatch(r"\d+", cleaned_text):
+        raise InputError("금액은 숫자와 `원` 형식으로 입력해야 합니다.")
+    return int(cleaned_text)
+
+
+def parse_date_text(text):
+    try:
+        return datetime.strptime(text.strip(), DATE_FORMAT).date()
+    except ValueError as error:
+        raise InputError("날짜는 `YYYY-MM-DD` 형식으로 입력해야 합니다.") from error
+
+
+def parse_cycle_text(text):
+    match = CYCLE_PATTERN.fullmatch(text.strip().lower())
     if not match:
-        return None
-    return int(match.group(1).replace(",", ""))
+        raise InputError("주기는 `30d` 또는 `1m` 같은 형식으로 입력해야 합니다.")
+
+    count = int(match.group(1))
+    unit = match.group(2)
+    if count <= 0:
+        raise InputError("주기 숫자는 1 이상이어야 합니다.")
+
+    return f"{count}{unit}"
 
 
-def _parse_cycle_to_days(cycle_text):
-    # 주기 문자열을 일(day) 단위 정수로 변환
-    normalized = cycle_text.strip().lower()
+def human_cycle_text(cycle_text):
+    match = CYCLE_PATTERN.fullmatch(cycle_text.strip().lower())
+    if not match:
+        return cycle_text
 
-    fixed_map = {
-        "매일": (1, "매일"),
-        "daily": (1, "매일"),
-        "매주": (7, "매주"),
-        "weekly": (7, "매주"),
-        "격주": (14, "격주"),
-        "biweekly": (14, "격주"),
-        "매월": (30, "매월"),
-        "monthly": (30, "매월"),
-    }
-    if normalized in fixed_map:
-        return fixed_map[normalized]
-
-    week_match = re.fullmatch(r"(\d+)\s*주", normalized)
-    if week_match:
-        weeks = int(week_match.group(1))
-        if weeks >= 1:
-            return weeks * 7, f"{weeks}주"
-
-    month_match = re.fullmatch(r"(\d+)\s*개월", normalized)
-    if month_match:
-        months = int(month_match.group(1))
-        if months >= 1:
-            return months * 30, f"{months}개월"
-
-    day_match = re.fullmatch(r"(\d+)\s*(일|day|days)", normalized)
-    if day_match:
-        days = int(day_match.group(1))
-        if days >= 1:
-            return days, f"{days}일"
-
-    return None, None
+    count = int(match.group(1))
+    unit = match.group(2)
+    if unit == "d":
+        return f"{count}일"
+    return f"{count}개월"
 
 
-def _parse_date(text):
-    # 날짜 문자열을 YYYY-MM-DD 형식으로 파싱
-    raw = text.strip()
-    formats = ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"]
-    for fmt in formats:
+def add_months(source_date, months):
+    month_index = source_date.month - 1 + months
+    year = source_date.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(source_date.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def calculate_next_payment_date(start_date, cycle_text):
+    match = CYCLE_PATTERN.fullmatch(cycle_text.strip().lower())
+    if not match:
+        raise InputError("주기 정보가 올바르지 않습니다.")
+
+    count = int(match.group(1))
+    unit = match.group(2)
+    today = date.today()
+    current_date = start_date
+
+    if current_date >= today:
+        return current_date
+
+    if unit == "d":
+        day_gap = (today - current_date).days
+        steps = day_gap // count
+        current_date = current_date + timedelta(days=steps * count)
+        while current_date < today:
+            current_date = current_date + timedelta(days=count)
+        return current_date
+
+    while current_date < today:
+        current_date = add_months(current_date, count)
+    return current_date
+
+
+def split_text_by_limit(text, limit=TEXT_LIMIT):
+    if not text:
+        return [""]
+
+    chunks = []
+    current_chunk = ""
+
+    for line in text.splitlines():
+        next_chunk = line if not current_chunk else f"{current_chunk}\n{line}"
+
+        if len(next_chunk) <= limit:
+            current_chunk = next_chunk
+            continue
+
+        if current_chunk:
+            chunks.append(current_chunk)
+            current_chunk = ""
+
+        if len(line) <= limit:
+            current_chunk = line
+            continue
+
+        start_index = 0
+        while start_index < len(line):
+            chunks.append(line[start_index:start_index + limit])
+            start_index += limit
+
+    if current_chunk:
+        chunks.append(current_chunk)
+
+    return chunks
+
+
+async def send_report(ctx, text):
+    for chunk in split_text_by_limit(text):
+        if not chunk.strip():
+            continue
+        await ctx.send(f"```text\n{chunk}\n```")
+
+
+def remember_message_mentions(message):
+    for mentioned_member in message.mentions:
+        label = getattr(mentioned_member, "display_name", None) or mentioned_member.name
+        resolved_user_cache[mentioned_member.id] = label
+
+
+async def resolve_user_label(user_id, guild=None):
+    cached_label = resolved_user_cache.get(user_id)
+    if cached_label:
+        return cached_label
+
+    if guild is not None:
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                member = None
+
+        if member is not None:
+            label = member.display_name
+            resolved_user_cache[user_id] = label
+            return label
+
+    user = bot.get_user(user_id)
+    if user is None:
         try:
-            return datetime.strptime(raw, fmt).date()
-        except ValueError:
-            continue
-    return None
+            user = await bot.fetch_user(user_id)
+        except (discord.NotFound, discord.HTTPException):
+            user = None
+
+    if user is not None:
+        label = getattr(user, "display_name", None) or user.name
+        resolved_user_cache[user_id] = label
+        return label
+
+    return f"사용자 {user_id}"
 
 
-def _current_subs_period_key(start_date, cycle_days, today=None):
-    # 오늘 기준 현재 회차의 시작일 키를 계산
-    if today is None:
-        today = date.today()
+def parse_tag_payload(raw_text):
+    match = TAG_PATTERN.fullmatch(raw_text.strip())
+    if not match:
+        raise InputError("형식이 올바르지 않습니다. 예시: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`")
 
-    if today < start_date:
+    event_name = match.group(1).strip()
+    payment_text = match.group(2).strip()
+    if not event_name:
+        raise InputError("태그 이름이 비어 있습니다.")
+
+    entries = []
+    seen_user_ids = set()
+
+    for pair_match in TAG_PAIR_PATTERN.finditer(payment_text):
+        user_id = int(pair_match.group(1))
+        amount = parse_currency_text(pair_match.group(2))
+        if user_id in seen_user_ids:
+            raise InputError("같은 사용자가 중복으로 멘션되었습니다.")
+        seen_user_ids.add(user_id)
+        entries.append((user_id, amount))
+
+    if not entries:
+        raise InputError("멘션과 금액을 하나 이상 입력해야 합니다.")
+
+    leftover_text = TAG_PAIR_PATTERN.sub("", payment_text)
+    leftover_text = re.sub(r"[\s,]", "", leftover_text)
+    if leftover_text:
+        raise InputError("태그 형식이 올바르지 않습니다. 각 멘션 뒤에 금액을 붙여 주세요.")
+
+    return event_name, entries
+
+
+def parse_subs_payload(raw_text):
+    match = SUBS_PATTERN.fullmatch(raw_text.strip())
+    if not match:
+        raise InputError("형식이 올바르지 않습니다. 예시: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`")
+
+    service_name = match.group(1).strip()
+    start_date = parse_date_text(match.group(2))
+    cycle_text = parse_cycle_text(match.group(3))
+    mention_block = match.group(4).strip()
+
+    amount_match = re.search(r"([\d,]+)\s*원?\s*$", mention_block)
+    if not amount_match:
+        raise InputError("마지막에 사용자 1명당 금액을 입력해야 합니다.")
+
+    amount = parse_currency_text(amount_match.group(1))
+    mentions_text = mention_block[:amount_match.start()].strip(" ,")
+    if not mentions_text:
+        raise InputError("멘션을 하나 이상 입력해야 합니다.")
+
+    user_ids = [int(value) for value in MENTION_PATTERN.findall(mentions_text)]
+    if not user_ids:
+        raise InputError("멘션을 하나 이상 입력해야 합니다.")
+
+    if len(user_ids) != len(set(user_ids)):
+        raise InputError("같은 사용자가 중복으로 멘션되었습니다.")
+
+    leftover_text = MENTION_PATTERN.sub("", mentions_text)
+    leftover_text = re.sub(r"[\s,]", "", leftover_text)
+    if leftover_text:
+        raise InputError("멘션 형식이 올바르지 않습니다. 멘션 뒤에는 금액만 남겨 주세요.")
+
+    return service_name, start_date, cycle_text, user_ids, amount
+
+
+def extract_single_mentioned_user_id(message):
+    mentioned_ids = [int(user_id) for user_id in MENTION_PATTERN.findall(message.content)]
+    unique_ids = list(dict.fromkeys(mentioned_ids))
+    if not unique_ids:
         return None
-
-    diff_days = (today - start_date).days
-    cycle_index = diff_days // cycle_days
-    period_start = start_date + timedelta(days=cycle_index * cycle_days)
-    return period_start.isoformat()
+    if len(unique_ids) != 1:
+        raise InputError("`t!bill`은 한 명의 사용자만 멘션해야 합니다.")
+    return unique_ids[0]
 
 
-def _parse_tag_command(message, payload):
-    # t!tag 형식: 태그명: @유저 금액, @유저 금액, ... (최소 1명)
-    if ":" not in payload:
-        return None, None
+async def build_accounting_report(ctx):
+    if not Accounting_List:
+        return ["등록된 회계 항목이 없습니다."]
 
-    tag_name, raw_items = payload.split(":", 1)
-    tag_name = tag_name.strip()
-    if not tag_name:
-        return None, None
+    sections = []
+    for event_name, user_map in Accounting_List.items():
+        lines = [f"[회계] {event_name}"]
+        total_due = 0
+        unpaid_lines = []
 
-    member_amounts = {}
-    for item in raw_items.split(","):
-        item = item.strip()
-        if not item:
-            continue
+        for user_id, amount in user_map.items():
+            if amount > 0:
+                total_due += amount
+                label = await resolve_user_label(user_id, ctx.guild)
+                unpaid_lines.append(f"- {label}: {format_amount(amount)}")
 
-        mention_ids = _mention_id_list(item)
-        amount = _parse_amount(item)
-        if not mention_ids or amount is None:
-            continue
-
-        member_name = _get_member_name(message, mention_ids[0])
-        member_amounts[member_name] = amount
-
-    if len(member_amounts) < 1:
-        return None, None
-
-    return tag_name, member_amounts
-
-
-def _parse_subs_command(message, payload):
-    # t!subs 권장 형식: 태그명 | @유저, @유저, ... | 금액원 | 주기 | 시작일
-    # 예시: t!subs 넷플릭스 | @ABC, @BCD | 7500원 | 매월 | 2026-02-01
-    parts = [part.strip() for part in payload.split("|")]
-    if len(parts) != 5:
-        return None, None
-
-    tag_name, members_text, amount_text, cycle_text, start_date_text = parts
-    if not tag_name:
-        return None, None
-
-    member_names = _parse_member_names(message, members_text)
-    if len(member_names) < 1:
-        return None, None
-
-    amount = _parse_amount(amount_text)
-    if amount is None:
-        return None, None
-
-    cycle_days, cycle_label = _parse_cycle_to_days(cycle_text)
-    if cycle_days is None:
-        return None, None
-
-    start_date = _parse_date(start_date_text)
-    if start_date is None:
-        return None, None
-
-    member_amounts = {name: amount for name in member_names}
-    subs_data = {
-        "members": member_amounts,
-        "cycle_days": cycle_days,
-        "cycle_label": cycle_label,
-        "start_date": start_date.isoformat(),
-    }
-    return tag_name, subs_data
-
-
-def _find_payer_name(message):
-    # pay 명령에서 멘션이 있으면 해당 유저를 결제자로 사용
-    mention_ids = _mention_id_list(message.content)
-    if mention_ids:
-        return _get_member_name(message, mention_ids[0])
-    return message.author.display_name
-
-
-def _parse_show_payload(payload):
-    # show 명령의 카테고리/태그 필터 해석
-    arg = payload.strip()
-    if not arg:
-        return "all", None
-
-    if arg in ["회계", "accounting"]:
-        return "accounting", None
-
-    if arg in ["구독", "subs", "subscription"]:
-        return "subs", None
-
-    return "all", arg
-
-
-def _build_dashboard_text(filter_tag=None, section_filter="all"):
-    # 저장된 회계/구독 태그와 결제 진행 상황을 문자열로 구성
-    title = "[Taxman 대시보드]" if filter_tag is None else f"[Taxman 대시보드: {filter_tag}]"
-    lines = [title]
-    accounting_found = False
-    subscribing_found = False
-
-    if section_filter in ["all", "accounting"]:
-        lines.append("\n[회계 태그]")
-        if not Accounting_List:
-            lines.append("- 없음")
+        lines.append(f"총 미납: {format_amount(total_due)}")
+        if unpaid_lines:
+            lines.append("미납자:")
+            lines.extend(unpaid_lines)
         else:
-            for entry in Accounting_List:
-                for tag_name, members in entry.items():
-                    if filter_tag is not None and tag_name != filter_tag:
-                        continue
-                    accounting_found = True
-                    paid_set = Accounting_Paid.get(tag_name, set())
-                    total_amount = sum(members.values())
-                    lines.append(
-                        f"- {tag_name} | 총액 {total_amount:,}원 | 결제 {len(paid_set)}/{len(members)}"
-                    )
-                    for member_name, amount in members.items():
-                        paid_mark = "✅" if member_name in paid_set else "❌"
-                        lines.append(f"  · {paid_mark} {member_name}: {amount:,}원")
-            if not accounting_found:
-                lines.append("- 없음")
+            lines.append("미납자: 없음")
 
-    if section_filter in ["all", "subs"]:
-        lines.append("\n[구독 태그]")
-        if not Subscribing_List:
-            lines.append("- 없음")
+        sections.append("\n".join(lines))
+
+    return sections
+
+
+async def build_subscription_report(ctx):
+    if not Subscribing_List:
+        return ["등록된 구독 항목이 없습니다."]
+
+    sections = []
+    for service_name, service_data in Subscribing_List.items():
+        start_date = parse_date_text(service_data["StartDate"])
+        cycle_text = service_data["Cycle"]
+        next_payment_date = calculate_next_payment_date(start_date, cycle_text)
+        user_map = service_data["Users"]
+
+        lines = [
+            f"[구독] {service_name}",
+            f"시작일: {format_date(start_date)}",
+            f"주기: {cycle_text} ({human_cycle_text(cycle_text)})",
+            f"다음 결제일: {format_date(next_payment_date)}",
+        ]
+
+        total_due = 0
+        unpaid_lines = []
+
+        for user_id, amount in user_map.items():
+            if amount > 0:
+                total_due += amount
+                label = await resolve_user_label(user_id, ctx.guild)
+                unpaid_lines.append(f"- {label}: {format_amount(amount)}")
+
+        lines.append(f"총 미납: {format_amount(total_due)}")
+        if unpaid_lines:
+            lines.append("미납자:")
+            lines.extend(unpaid_lines)
         else:
-            for entry in Subscribing_List:
-                for tag_name, subs_data in entry.items():
-                    if filter_tag is not None and tag_name != filter_tag:
-                        continue
+            lines.append("미납자: 없음")
 
-                    members = subs_data["members"]
-                    cycle_days = subs_data["cycle_days"]
-                    cycle_label = subs_data["cycle_label"]
-                    start_date = _parse_date(subs_data["start_date"])
-                    if start_date is None:
-                        continue
+        sections.append("\n".join(lines))
 
-                    period_key = _current_subs_period_key(start_date, cycle_days)
-                    paid_set = set()
-                    if period_key is not None:
-                        paid_set = Subscribing_Paid.get(tag_name, {}).get(period_key, set())
-
-                    subscribing_found = True
-                    one_fee = next(iter(members.values())) if members else 0
-                    lines.append(
-                        f"- {tag_name} | 1인 {one_fee:,}원 | 주기 {cycle_label} | 시작 {start_date.isoformat()}"
-                    )
-
-                    if period_key is None:
-                        lines.append("  · 아직 첫 정산 시작일 전입니다.")
-                    else:
-                        lines.append(
-                            f"  · 현재 회차 시작 {period_key} | 결제 {len(paid_set)}/{len(members)}"
-                        )
-
-                    for member_name, amount in members.items():
-                        paid_mark = "✅" if member_name in paid_set else "❌"
-                        lines.append(f"  · {paid_mark} {member_name}: {amount:,}원")
-
-            if not subscribing_found:
-                lines.append("- 없음")
-
-    if filter_tag is not None and section_filter == "all" and not accounting_found and not subscribing_found:
-        lines.append("\n해당 태그를 찾지 못했습니다.")
-
-    if filter_tag is not None and section_filter == "accounting" and not accounting_found:
-        lines.append("\n해당 회계 태그를 찾지 못했습니다.")
-
-    if filter_tag is not None and section_filter == "subs" and not subscribing_found:
-        lines.append("\n해당 구독 태그를 찾지 못했습니다.")
-
-    return "\n".join(lines)
+    return sections
 
 
-def _build_bill_text(user_name):
-    # 요청 사용자 기준 현재 즉시 납부 대상 금액 목록과 총합 계산
-    lines = [f"[이번 청구서: {user_name}]"]
-    total_due = 0
-    line_count = 0
+async def build_exact_report(ctx, target_name):
+    sections = []
 
-    lines.append("\n[회계]")
-    has_accounting_due = False
-    for entry in Accounting_List:
-        for tag_name, members in entry.items():
-            if user_name not in members:
-                continue
+    if target_name in Accounting_List:
+        user_map = Accounting_List[target_name]
+        lines = [f"[회계] {target_name}"]
+        total_due = 0
 
-            paid_set = Accounting_Paid.get(tag_name, set())
-            if user_name in paid_set:
-                continue
+        for user_id, amount in user_map.items():
+            label = await resolve_user_label(user_id, ctx.guild)
+            if amount > 0:
+                total_due += amount
+                status_text = f"미납 {format_amount(amount)}"
+            else:
+                status_text = "납부 완료"
+            lines.append(f"- {label}: {status_text}")
 
-            due_amount = members[user_name]
-            total_due += due_amount
-            has_accounting_due = True
-            line_count += 1
-            lines.append(f"- {tag_name}: {due_amount:,}원")
+        lines.insert(1, f"총 미납: {format_amount(total_due)}")
+        sections.append("\n".join(lines))
 
-    if not has_accounting_due:
-        lines.append("- 없음")
+    if target_name in Subscribing_List:
+        service_data = Subscribing_List[target_name]
+        start_date = parse_date_text(service_data["StartDate"])
+        cycle_text = service_data["Cycle"]
+        next_payment_date = calculate_next_payment_date(start_date, cycle_text)
+        user_map = service_data["Users"]
 
-    lines.append("\n[구독]")
-    has_subs_due = False
-    for entry in Subscribing_List:
-        for tag_name, subs_data in entry.items():
-            members = subs_data["members"]
-            if user_name not in members:
-                continue
+        lines = [
+            f"[구독] {target_name}",
+            f"시작일: {format_date(start_date)}",
+            f"주기: {cycle_text} ({human_cycle_text(cycle_text)})",
+            f"다음 결제일: {format_date(next_payment_date)}",
+        ]
 
-            cycle_days = subs_data["cycle_days"]
-            start_date = _parse_date(subs_data["start_date"])
-            if start_date is None:
-                continue
+        total_due = 0
+        for user_id, amount in user_map.items():
+            label = await resolve_user_label(user_id, ctx.guild)
+            if amount > 0:
+                total_due += amount
+                status_text = f"미납 {format_amount(amount)}"
+            else:
+                status_text = "납부 완료"
+            lines.append(f"- {label}: {status_text}")
 
-            period_key = _current_subs_period_key(start_date, cycle_days)
-            if period_key is None:
-                continue
+        lines.insert(4, f"총 미납: {format_amount(total_due)}")
+        sections.append("\n".join(lines))
 
-            paid_set = Subscribing_Paid.get(tag_name, {}).get(period_key, set())
-            if user_name in paid_set:
-                continue
-
-            due_amount = members[user_name]
-            total_due += due_amount
-            has_subs_due = True
-            line_count += 1
-            lines.append(f"- {tag_name} (회차 시작 {period_key}): {due_amount:,}원")
-
-    if not has_subs_due:
-        lines.append("- 없음")
-
-    lines.append(f"\n합계: {total_due:,}원")
-
-    if line_count == 0:
-        lines.append("현재 바로 납부할 금액이 없습니다.")
-
-    return "\n".join(lines)
+    return sections
 
 
-def _resolve_bill_user_name(message, payload):
-    # bill 명령 조회 대상을 결정 (미입력 시 본인, 멘션 입력 시 해당 유저)
-    raw = payload.strip()
-    if not raw:
-        return message.author.display_name, None
-
-    mention_ids = _mention_id_list(raw)
-    if not mention_ids:
-        return None, "형식 오류: t!bill 또는 t!bill @유저 형태로 입력해 주세요."
-
-    target_name = _get_member_name(message, mention_ids[0])
-    return target_name, None
-
-
-def _help_text():
-    # 도움말 문구 구성
-    return "\n".join([
-        "사용 가능한 명령어",
-        "- t!help",
-        "- t!tag <태그명>: @유저 금액, @유저 금액, ...",
-        "  예) t!tag 고깃집: @ABC 15600원, @BCD 7800원",
-        "- t!t <...> (tag 축약)",
-        "- t!subs <태그명> | @유저, @유저, ... | 금액원 | 주기 | 시작일",
-        "  예) t!subs 넷플릭스 | @ABC, @BCD | 7500원 | 매월 | 2026-02-01",
-        "  주기 예시: 매일, 매주, 격주, 매월, 2주, 3개월, 45일",
-        "- t!s <...> (subs 축약)",
-        "- t!pay <태그명> [from @결제자]",
-        "  예) t!pay 고깃집",
-        "  예) t!p 넷플릭스 from @ABC",
-        "- t!p <...> (pay 축약)",
-        "- t!show / t!display / t!dashboard / t!d",
-        "  예) t!show",
-        "  예) t!show 고깃집",
-        "  예) t!show 회계",
-        "  예) t!show 구독",
-        "- t!bill / t!b",
-        "  예) t!bill",
-        "  예) t!bill @ABC",
-    ])
-
-
-@client.event
+@bot.event
 async def on_ready():
-    print(f"We have logged in as {client.user}")
+    print(f"로그인 완료: {bot.user}")
+    try:
+        await bot.change_presence(activity=discord.Game(name="t!help"))
+    except discord.HTTPException:
+        pass
 
 
-@client.event
-async def on_message(message):
-    # 봇 자신의 메시지는 무시
-    if message.author == client.user:
+@bot.command(name="tag", aliases=["t"])
+async def tag_command(ctx, *, raw_text=None):
+    if not raw_text:
+        await ctx.send("사용법: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`")
         return
 
-    # 접두사가 다르면 무시
-    if not message.content.startswith(COMMAND_PREFIX):
+    try:
+        event_name, entries = parse_tag_payload(raw_text)
+    except InputError as error:
+        await ctx.send(str(error))
         return
 
-    content = message.content[len(COMMAND_PREFIX):].strip()
-    if not content:
-        await message.channel.send("명령어가 비어 있습니다. t!help 를 확인해 주세요.")
+    remember_message_mentions(ctx.message)
+    replaced = event_name in Accounting_List
+    Accounting_List[event_name] = {user_id: amount for user_id, amount in entries}
+
+    lines = [f"'{event_name}' 태그를 {'수정' if replaced else '저장'}했습니다."]
+    for user_id, amount in entries:
+        label = await resolve_user_label(user_id, ctx.guild)
+        lines.append(f"- {label}: {format_amount(amount)}")
+
+    await send_report(ctx, "\n".join(lines))
+
+
+@bot.command(name="subs", aliases=["s"])
+async def subs_command(ctx, *, raw_text=None):
+    if not raw_text:
+        await ctx.send("사용법: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`")
         return
 
-    parts = content.split(maxsplit=1)
-    command = parts[0].lower()
-    payload = parts[1] if len(parts) > 1 else ""
-
-    if command == "help":
-        await message.channel.send(_help_text())
+    try:
+        service_name, start_date, cycle_text, user_ids, amount = parse_subs_payload(raw_text)
+    except InputError as error:
+        await ctx.send(str(error))
         return
 
-    if command in ["show", "display", "dashboard", "d"]:
-        section_filter, filter_tag = _parse_show_payload(payload)
-        await message.channel.send(_build_dashboard_text(filter_tag, section_filter))
+    remember_message_mentions(ctx.message)
+    replaced = service_name in Subscribing_List
+    Subscribing_List[service_name] = {
+        "Cycle": cycle_text,
+        "StartDate": format_date(start_date),
+        "Users": {user_id: amount for user_id in user_ids},
+    }
+
+    lines = [
+        f"'{service_name}' 구독을 {'수정' if replaced else '저장'}했습니다.",
+        f"- 시작일: {format_date(start_date)}",
+        f"- 주기: {cycle_text} ({human_cycle_text(cycle_text)})",
+        f"- 1인당 금액: {format_amount(amount)}",
+    ]
+
+    for user_id in user_ids:
+        label = await resolve_user_label(user_id, ctx.guild)
+        lines.append(f"- {label}: {format_amount(amount)}")
+
+    await send_report(ctx, "\n".join(lines))
+
+
+@bot.command(name="pay", aliases=["p"])
+async def pay_command(ctx, *, target_name=None):
+    if not target_name:
+        await ctx.send("사용법: `t!pay 고깃집`")
         return
 
-    if command in ["bill", "b"]:
-        target_name, error_message = _resolve_bill_user_name(message, payload)
-        if error_message is not None:
-            await message.channel.send(error_message)
-            return
-
-        await message.channel.send(_build_bill_text(target_name))
+    target_name = target_name.strip()
+    if not target_name:
+        await ctx.send("항목 이름을 입력해 주세요.")
         return
 
-    if command in ["tag", "t"]:
-        tag_name, member_amounts = _parse_tag_command(message, payload)
-        if tag_name is None:
-            await message.channel.send("형식 오류: t!tag 고깃집: @ABC 15600원, @BCD 7800원")
-            return
+    updated_lines = []
+    already_paid_lines = []
+    not_registered_lines = []
+    found_any = False
+    updated_any = False
+    matched_user = False
 
-        _upsert_accounting_tag(tag_name, member_amounts)
-        total_amount = sum(member_amounts.values())
-        await message.channel.send(
-            f"회계 태그 저장 완료: {tag_name} | 인원 {len(member_amounts)}명 | 총액 {total_amount:,}원"
-        )
+    if target_name in Accounting_List:
+        found_any = True
+        user_map = Accounting_List[target_name]
+        if ctx.author.id in user_map:
+            matched_user = True
+            previous_amount = user_map[ctx.author.id]
+            if previous_amount > 0:
+                user_map[ctx.author.id] = 0
+                updated_any = True
+                updated_lines.append(f"- [회계] {target_name}: {format_amount(previous_amount)} -> 0원")
+            else:
+                already_paid_lines.append(f"- [회계] {target_name}: 이미 납부 완료")
+        else:
+            not_registered_lines.append(f"- [회계] {target_name}: 당신은 등록되어 있지 않습니다.")
+
+    if target_name in Subscribing_List:
+        found_any = True
+        user_map = Subscribing_List[target_name]["Users"]
+        if ctx.author.id in user_map:
+            matched_user = True
+            previous_amount = user_map[ctx.author.id]
+            if previous_amount > 0:
+                user_map[ctx.author.id] = 0
+                updated_any = True
+                updated_lines.append(f"- [구독] {target_name}: {format_amount(previous_amount)} -> 0원")
+            else:
+                already_paid_lines.append(f"- [구독] {target_name}: 이미 납부 완료")
+        else:
+            not_registered_lines.append(f"- [구독] {target_name}: 당신은 등록되어 있지 않습니다.")
+
+    if not found_any:
+        await ctx.send(f"'{target_name}' 항목을 찾을 수 없습니다.")
         return
 
-    if command in ["subs", "s"]:
-        tag_name, subs_data = _parse_subs_command(message, payload)
-        if tag_name is None:
-            await message.channel.send(
-                "형식 오류: t!subs 넷플릭스 | @ABC, @BCD | 7500원 | 매월 | 2026-02-01"
+    if updated_any:
+        lines = [f"'{target_name}' 항목의 납부 처리를 완료했습니다."]
+        lines.extend(updated_lines)
+        if already_paid_lines:
+            lines.append("이미 납부 완료 상태:")
+            lines.extend(already_paid_lines)
+        if not_registered_lines:
+            lines.append("등록되지 않은 항목:")
+            lines.extend(not_registered_lines)
+        await send_report(ctx, "\n".join(lines))
+        return
+
+    if matched_user:
+        lines = [f"'{target_name}' 항목은 이미 납부 완료 상태입니다."]
+        lines.extend(already_paid_lines)
+        await send_report(ctx, "\n".join(lines))
+        return
+
+    lines = [f"'{target_name}' 항목에 당신의 미납 내역이 없습니다."]
+    lines.extend(not_registered_lines)
+    await send_report(ctx, "\n".join(lines))
+
+
+@bot.command(name="show")
+async def show_command(ctx, *, target_name=None):
+    if not target_name:
+        await ctx.send("사용법: `t!show 회계`, `t!show 구독`, `t!show 고깃집`")
+        return
+
+    query = target_name.strip()
+    if not query:
+        await ctx.send("조회할 이름을 입력해 주세요.")
+        return
+
+    lowered_query = query.lower()
+    if lowered_query in ACCOUNTING_KEYWORDS:
+        sections = await build_accounting_report(ctx)
+        await send_report(ctx, "\n\n".join(sections))
+        return
+
+    if lowered_query in SUBSCRIPTION_KEYWORDS:
+        sections = await build_subscription_report(ctx)
+        await send_report(ctx, "\n\n".join(sections))
+        return
+
+    sections = await build_exact_report(ctx, query)
+    if not sections:
+        await ctx.send(f"'{query}' 항목을 찾을 수 없습니다.")
+        return
+
+    await send_report(ctx, "\n\n".join(sections))
+
+
+@bot.command(name="bill")
+async def bill_command(ctx, *, raw_text=None):
+    try:
+        user_id = extract_single_mentioned_user_id(ctx.message)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    if user_id is None:
+        await ctx.send("사용법: `t!bill @UserA`")
+        return
+
+    remember_message_mentions(ctx.message)
+    user_label = await resolve_user_label(user_id, ctx.guild)
+
+    debt_lines = []
+    total_due = 0
+
+    for event_name, user_map in Accounting_List.items():
+        amount = user_map.get(user_id, 0)
+        if amount > 0:
+            total_due += amount
+            debt_lines.append(f"- [회계] {event_name}: {format_amount(amount)}")
+
+    for service_name, service_data in Subscribing_List.items():
+        amount = service_data["Users"].get(user_id, 0)
+        if amount > 0:
+            total_due += amount
+            start_date = parse_date_text(service_data["StartDate"])
+            next_payment_date = calculate_next_payment_date(start_date, service_data["Cycle"])
+            debt_lines.append(
+                f"- [구독] {service_name}: {format_amount(amount)} / 다음 결제일 {format_date(next_payment_date)}"
             )
-            return
 
-        _upsert_subs_tag(tag_name, subs_data)
-        members = subs_data["members"]
-        one_fee = next(iter(members.values())) if members else 0
-        await message.channel.send(
-            f"구독 태그 저장 완료: {tag_name} | 인원 {len(members)}명 | 1인 {one_fee:,}원 | 주기 {subs_data['cycle_label']} | 시작 {subs_data['start_date']}"
-        )
+    if not debt_lines:
+        await ctx.send(f"{user_label} 님의 미납 내역이 없습니다.")
         return
 
-    if command in ["pay", "p"]:
-        tag_name = payload.split()[0] if payload.strip() else ""
-        if not tag_name:
-            await message.channel.send("형식 오류: t!pay 고깃집 또는 t!p 넷플릭스 from @ABC")
-            return
+    lines = [f"[{user_label}] 미납 요약", f"총 미납: {format_amount(total_due)}"]
+    lines.extend(debt_lines)
+    await send_report(ctx, "\n".join(lines))
 
-        payer_name = _find_payer_name(message)
 
-        accounting_entry = _find_tag(Accounting_List, tag_name)
-        if accounting_entry is not None:
-            if payer_name not in accounting_entry:
-                await message.channel.send(f"{payer_name}님은 '{tag_name}' 회계 대상이 아닙니다.")
-                return
-            Accounting_Paid.setdefault(tag_name, set()).add(payer_name)
-            paid_count = len(Accounting_Paid.get(tag_name, set()))
-            total_count = len(accounting_entry)
-            await message.channel.send(
-                f"회계 결제 반영: {tag_name} | 결제자 {payer_name} | ({paid_count}/{total_count} 완료)"
-            )
-            return
+@bot.command(name="help")
+async def help_command(ctx):
+    embed = discord.Embed(
+        title="Taxman 도움말",
+        description=(
+            "회계, 구독, 납부 내역을 `t!` 접두사로 관리합니다.\n"
+            "데이터는 메모리에만 저장되므로 봇을 재시작하면 초기화됩니다."
+        ),
+        color=discord.Color.blurple(),
+    )
 
-        subs_entry = _find_tag(Subscribing_List, tag_name)
-        if subs_entry is not None:
-            members = subs_entry["members"]
-            if payer_name not in members:
-                await message.channel.send(f"{payer_name}님은 '{tag_name}' 구독 대상이 아닙니다.")
-                return
+    embed.add_field(
+        name="t!tag / t!t",
+        value=(
+            "예시: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`\n"
+            "이벤트 이름 뒤에 멘션과 각 금액을 나열해 저장합니다."
+        ),
+        inline=False,
+    )
 
-            start_date = _parse_date(subs_entry["start_date"])
-            cycle_days = subs_entry["cycle_days"]
-            if start_date is None:
-                await message.channel.send(f"'{tag_name}' 구독 시작일 데이터가 올바르지 않습니다.")
-                return
+    embed.add_field(
+        name="t!subs / t!s",
+        value=(
+            "예시: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`\n"
+            "서비스명, 시작일, 주기, 멘션 목록, 1인당 금액 순서로 입력합니다."
+        ),
+        inline=False,
+    )
 
-            period_key = _current_subs_period_key(start_date, cycle_days)
-            if period_key is None:
-                await message.channel.send(f"'{tag_name}'는 아직 첫 정산 시작일 전입니다.")
-                return
+    embed.add_field(
+        name="t!pay / t!p",
+        value=(
+            "예시: `t!pay 고깃집`\n"
+            "명령을 보낸 본인이 해당 항목에 등록되어 있으면 미납액을 0원으로 바꿉니다."
+        ),
+        inline=False,
+    )
 
-            Subscribing_Paid.setdefault(tag_name, {}).setdefault(period_key, set()).add(payer_name)
-            paid_count = len(Subscribing_Paid.get(tag_name, {}).get(period_key, set()))
-            total_count = len(members)
-            await message.channel.send(
-                f"구독 결제 반영: {tag_name} | 회차 시작 {period_key} | 결제자 {payer_name} | ({paid_count}/{total_count} 완료)"
-            )
-            return
+    embed.add_field(
+        name="t!show",
+        value=(
+            "예시: `t!show 회계`, `t!show 구독`, `t!show 고깃집`\n"
+            "회계/구독 전체 요약 또는 특정 항목의 상세 내역을 보여 줍니다."
+        ),
+        inline=False,
+    )
 
-        await message.channel.send(f"'{tag_name}' 태그를 찾지 못했습니다. 먼저 t!tag 또는 t!subs 로 등록해 주세요.")
+    embed.add_field(
+        name="t!bill",
+        value=(
+            "예시: `t!bill @UserA`\n"
+            "멘션한 사용자의 회계와 구독 미납액을 모두 합쳐 보여 줍니다."
+        ),
+        inline=False,
+    )
+
+    embed.set_footer(text="오류가 나면 입력 형식부터 확인해 주세요.")
+    await ctx.send(embed=embed)
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
         return
 
-    # 지원하지 않는 명령어 처리
-    await message.channel.send("알 수 없는 명령어입니다. t!help 를 확인하세요.")
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send("필수 인자가 부족합니다. `t!help`로 사용법을 확인해 주세요.")
+        return
+
+    if isinstance(error, commands.BadArgument):
+        await ctx.send("입력 형식이 올바르지 않습니다. `t!help`를 확인해 주세요.")
+        return
+
+    if isinstance(error, commands.CommandInvokeError):
+        print(f"명령 실행 오류: {error.original}")
+        await ctx.send("명령 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
+        return
+
+    print(f"알 수 없는 오류: {error}")
+    await ctx.send("알 수 없는 오류가 발생했습니다.")
 
 
-client.run(token)
+def load_token():
+    env_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    if env_token:
+        return env_token
+
+    token_path = Path(r"C:\Users\이하승\Desktop\API Keys\Taxman.txt")
+    if token_path.exists():
+        token_text = token_path.read_text(encoding="utf-8").strip()
+        if token_text:
+            return token_text
+
+    raise RuntimeError(
+        "디스코드 봇 토큰을 찾을 수 없습니다. DISCORD_BOT_TOKEN 환경 변수 또는 "
+        "C:\\Users\\이하승\\Desktop\\tokens\\Taxman_token.txt 파일을 확인해 주세요."
+    )
+
+
+def main():
+    token = load_token()
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as error:
+        print(error)
+
+
+def parse_currency_text(text):
+    cleaned_text = text.replace(",", "").replace("원", "").strip()
+    if not re.fullmatch(r"\d+", cleaned_text):
+        raise InputError("금액은 숫자와 `원` 형식으로 입력해야 합니다.")
+    return int(cleaned_text)
+
+
+def parse_date_text(text):
+    try:
+        return datetime.strptime(text.strip(), DATE_FORMAT).date()
+    except ValueError as error:
+        raise InputError("날짜는 `YYYY-MM-DD` 형식으로 입력해야 합니다.") from error
+
+
+def parse_cycle_text(text):
+    match = CYCLE_PATTERN.fullmatch(text.strip().lower())
+    if not match:
+        raise InputError("주기는 `30d` 또는 `1m` 같은 형식으로 입력해야 합니다.")
+
+    count = int(match.group(1))
+    unit = match.group(2)
+    if count <= 0:
+        raise InputError("주기 숫자는 1 이상이어야 합니다.")
+
+    return f"{count}{unit}"
+
+
+def human_cycle_text(cycle_text):
+    match = CYCLE_PATTERN.fullmatch(cycle_text.strip().lower())
+    if not match:
+        return cycle_text
+
+    count = int(match.group(1))
+    unit = match.group(2)
+    if unit == "d":
+        return f"{count}일"
+    return f"{count}개월"
+
+
+def add_months(source_date, months):
+    month_index = source_date.month - 1 + months
+    year = source_date.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(source_date.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def calculate_next_payment_date(start_date, cycle_text):
+    match = CYCLE_PATTERN.fullmatch(cycle_text.strip().lower())
+    if not match:
+        raise InputError("주기 정보가 올바르지 않습니다.")
+
+    count = int(match.group(1))
+    unit = match.group(2)
+    today = date.today()
+    current_date = start_date
+
+    if current_date >= today:
+        return current_date
+
+    if unit == "d":
+        day_gap = (today - current_date).days
+        steps = day_gap // count
+        current_date = current_date + timedelta(days=steps * count)
+        while current_date < today:
+            current_date = current_date + timedelta(days=count)
+        return current_date
+
+    while current_date < today:
+        current_date = add_months(current_date, count)
+    return current_date
+
+
+def split_text_by_limit(text, limit=TEXT_LIMIT):
+    if not text:
+        return [""]
+
+    chunks = []
+    current_chunk = ""
+
+    for line in text.splitlines():
+        next_chunk = line if not current_chunk else f"{current_chunk}\n{line}"
+
+        if len(next_chunk) <= limit:
+            current_chunk = next_chunk
+            continue
+
+        if current_chunk:
+            chunks.append(current_chunk)
+            current_chunk = ""
+
+        if len(line) <= limit:
+            current_chunk = line
+            continue
+
+        start_index = 0
+        while start_index < len(line):
+            chunks.append(line[start_index:start_index + limit])
+            start_index += limit
+
+    if current_chunk:
+        chunks.append(current_chunk)
+
+    return chunks
+
+
+async def send_report(ctx, text):
+    for chunk in split_text_by_limit(text):
+        if not chunk.strip():
+            continue
+        await ctx.send(f"```text\n{chunk}\n```")
+
+
+def remember_message_mentions(message):
+    for mentioned_member in message.mentions:
+        label = getattr(mentioned_member, "display_name", None) or mentioned_member.name
+        resolved_user_cache[mentioned_member.id] = label
+
+
+async def resolve_user_label(user_id, guild=None):
+    cached_label = resolved_user_cache.get(user_id)
+    if cached_label:
+        return cached_label
+
+    if guild is not None:
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                member = None
+
+        if member is not None:
+            label = member.display_name
+            resolved_user_cache[user_id] = label
+            return label
+
+    user = bot.get_user(user_id)
+    if user is None:
+        try:
+            user = await bot.fetch_user(user_id)
+        except (discord.NotFound, discord.HTTPException):
+            user = None
+
+    if user is not None:
+        label = getattr(user, "display_name", None) or user.name
+        resolved_user_cache[user_id] = label
+        return label
+
+    return f"사용자 {user_id}"
+
+
+def parse_tag_payload(raw_text):
+    match = TAG_PATTERN.fullmatch(raw_text.strip())
+    if not match:
+        raise InputError("형식이 올바르지 않습니다. 예시: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`")
+
+    event_name = match.group(1).strip()
+    payment_text = match.group(2).strip()
+    if not event_name:
+        raise InputError("태그 이름이 비어 있습니다.")
+
+    entries = []
+    seen_user_ids = set()
+
+    for pair_match in TAG_PAIR_PATTERN.finditer(payment_text):
+        user_id = int(pair_match.group(1))
+        amount = parse_currency_text(pair_match.group(2))
+        if user_id in seen_user_ids:
+            raise InputError("같은 사용자가 중복으로 멘션되었습니다.")
+        seen_user_ids.add(user_id)
+        entries.append((user_id, amount))
+
+    if not entries:
+        raise InputError("멘션과 금액을 하나 이상 입력해야 합니다.")
+
+    leftover_text = TAG_PAIR_PATTERN.sub("", payment_text)
+    leftover_text = re.sub(r"[\s,]", "", leftover_text)
+    if leftover_text:
+        raise InputError("태그 형식이 올바르지 않습니다. 각 멘션 뒤에 금액을 붙여 주세요.")
+
+    return event_name, entries
+
+
+def parse_subs_payload(raw_text):
+    match = SUBS_PATTERN.fullmatch(raw_text.strip())
+    if not match:
+        raise InputError("형식이 올바르지 않습니다. 예시: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`")
+
+    service_name = match.group(1).strip()
+    start_date = parse_date_text(match.group(2))
+    cycle_text = parse_cycle_text(match.group(3))
+    mention_block = match.group(4).strip()
+
+    amount_match = re.search(r"([\d,]+)\s*원?\s*$", mention_block)
+    if not amount_match:
+        raise InputError("마지막에 사용자 1명당 금액을 입력해야 합니다.")
+
+    amount = parse_currency_text(amount_match.group(1))
+    mentions_text = mention_block[:amount_match.start()].strip(" ,")
+    if not mentions_text:
+        raise InputError("멘션을 하나 이상 입력해야 합니다.")
+
+    user_ids = [int(value) for value in MENTION_PATTERN.findall(mentions_text)]
+    if not user_ids:
+        raise InputError("멘션을 하나 이상 입력해야 합니다.")
+
+    if len(user_ids) != len(set(user_ids)):
+        raise InputError("같은 사용자가 중복으로 멘션되었습니다.")
+
+    leftover_text = MENTION_PATTERN.sub("", mentions_text)
+    leftover_text = re.sub(r"[\s,]", "", leftover_text)
+    if leftover_text:
+        raise InputError("멘션 형식이 올바르지 않습니다. 멘션 뒤에는 금액만 남겨 주세요.")
+
+    return service_name, start_date, cycle_text, user_ids, amount
+
+
+def extract_single_mentioned_user_id(message):
+    mentioned_ids = [int(user_id) for user_id in MENTION_PATTERN.findall(message.content)]
+    unique_ids = list(dict.fromkeys(mentioned_ids))
+    if not unique_ids:
+        return None
+    if len(unique_ids) != 1:
+        raise InputError("`t!bill`은 한 명의 사용자만 멘션해야 합니다.")
+    return unique_ids[0]
+
+
+async def build_accounting_report(ctx):
+    if not Accounting_List:
+        return ["등록된 회계 항목이 없습니다."]
+
+    sections = []
+    for event_name, user_map in Accounting_List.items():
+        lines = [f"[회계] {event_name}"]
+        total_due = 0
+        unpaid_lines = []
+
+        for user_id, amount in user_map.items():
+            if amount > 0:
+                total_due += amount
+                label = await resolve_user_label(user_id, ctx.guild)
+                unpaid_lines.append(f"- {label}: {format_amount(amount)}")
+
+        lines.append(f"총 미납: {format_amount(total_due)}")
+        if unpaid_lines:
+            lines.append("미납자:")
+            lines.extend(unpaid_lines)
+        else:
+            lines.append("미납자: 없음")
+
+        sections.append("\n".join(lines))
+
+    return sections
+
+
+async def build_subscription_report(ctx):
+    if not Subscribing_List:
+        return ["등록된 구독 항목이 없습니다."]
+
+    sections = []
+    for service_name, service_data in Subscribing_List.items():
+        start_date = parse_date_text(service_data["StartDate"])
+        cycle_text = service_data["Cycle"]
+        next_payment_date = calculate_next_payment_date(start_date, cycle_text)
+        user_map = service_data["Users"]
+
+        lines = [
+            f"[구독] {service_name}",
+            f"시작일: {format_date(start_date)}",
+            f"주기: {cycle_text} ({human_cycle_text(cycle_text)})",
+            f"다음 결제일: {format_date(next_payment_date)}",
+        ]
+
+        total_due = 0
+        unpaid_lines = []
+
+        for user_id, amount in user_map.items():
+            if amount > 0:
+                total_due += amount
+                label = await resolve_user_label(user_id, ctx.guild)
+                unpaid_lines.append(f"- {label}: {format_amount(amount)}")
+
+        lines.append(f"총 미납: {format_amount(total_due)}")
+        if unpaid_lines:
+            lines.append("미납자:")
+            lines.extend(unpaid_lines)
+        else:
+            lines.append("미납자: 없음")
+
+        sections.append("\n".join(lines))
+
+    return sections
+
+
+async def build_exact_report(ctx, target_name):
+    sections = []
+
+    if target_name in Accounting_List:
+        user_map = Accounting_List[target_name]
+        lines = [f"[회계] {target_name}"]
+        total_due = 0
+
+        for user_id, amount in user_map.items():
+            label = await resolve_user_label(user_id, ctx.guild)
+            if amount > 0:
+                total_due += amount
+                status_text = f"미납 {format_amount(amount)}"
+            else:
+                status_text = "납부 완료"
+            lines.append(f"- {label}: {status_text}")
+
+        lines.insert(1, f"총 미납: {format_amount(total_due)}")
+        sections.append("\n".join(lines))
+
+    if target_name in Subscribing_List:
+        service_data = Subscribing_List[target_name]
+        start_date = parse_date_text(service_data["StartDate"])
+        cycle_text = service_data["Cycle"]
+        next_payment_date = calculate_next_payment_date(start_date, cycle_text)
+        user_map = service_data["Users"]
+
+        lines = [
+            f"[구독] {target_name}",
+            f"시작일: {format_date(start_date)}",
+            f"주기: {cycle_text} ({human_cycle_text(cycle_text)})",
+            f"다음 결제일: {format_date(next_payment_date)}",
+        ]
+
+        total_due = 0
+        for user_id, amount in user_map.items():
+            label = await resolve_user_label(user_id, ctx.guild)
+            if amount > 0:
+                total_due += amount
+                status_text = f"미납 {format_amount(amount)}"
+            else:
+                status_text = "납부 완료"
+            lines.append(f"- {label}: {status_text}")
+
+        lines.insert(4, f"총 미납: {format_amount(total_due)}")
+        sections.append("\n".join(lines))
+
+    return sections
+
+
+@bot.event
+async def on_ready():
+    print(f"로그인 완료: {bot.user}")
+    try:
+        await bot.change_presence(activity=discord.Game(name="t!help"))
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="tag", aliases=["t"])
+async def tag_command(ctx, *, raw_text=None):
+    if not raw_text:
+        await ctx.send("사용법: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`")
+        return
+
+    try:
+        event_name, entries = parse_tag_payload(raw_text)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    remember_message_mentions(ctx.message)
+    replaced = event_name in Accounting_List
+    Accounting_List[event_name] = {user_id: amount for user_id, amount in entries}
+
+    lines = [f"'{event_name}' 태그를 {'수정' if replaced else '저장'}했습니다."]
+    for user_id, amount in entries:
+        label = await resolve_user_label(user_id, ctx.guild)
+        lines.append(f"- {label}: {format_amount(amount)}")
+
+    await send_report(ctx, "\n".join(lines))
+
+
+@bot.command(name="subs", aliases=["s"])
+async def subs_command(ctx, *, raw_text=None):
+    if not raw_text:
+        await ctx.send("사용법: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`")
+        return
+
+    try:
+        service_name, start_date, cycle_text, user_ids, amount = parse_subs_payload(raw_text)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    remember_message_mentions(ctx.message)
+    replaced = service_name in Subscribing_List
+    Subscribing_List[service_name] = {
+        "Cycle": cycle_text,
+        "StartDate": format_date(start_date),
+        "Users": {user_id: amount for user_id in user_ids},
+    }
+
+    lines = [
+        f"'{service_name}' 구독을 {'수정' if replaced else '저장'}했습니다.",
+        f"- 시작일: {format_date(start_date)}",
+        f"- 주기: {cycle_text} ({human_cycle_text(cycle_text)})",
+        f"- 1인당 금액: {format_amount(amount)}",
+    ]
+
+    for user_id in user_ids:
+        label = await resolve_user_label(user_id, ctx.guild)
+        lines.append(f"- {label}: {format_amount(amount)}")
+
+    await send_report(ctx, "\n".join(lines))
+
+
+@bot.command(name="pay", aliases=["p"])
+async def pay_command(ctx, *, target_name=None):
+    if not target_name:
+        await ctx.send("사용법: `t!pay 고깃집`")
+        return
+
+    target_name = target_name.strip()
+    if not target_name:
+        await ctx.send("항목 이름을 입력해 주세요.")
+        return
+
+    updated_lines = []
+    already_paid_lines = []
+    not_registered_lines = []
+    found_any = False
+    updated_any = False
+    matched_user = False
+
+    if target_name in Accounting_List:
+        found_any = True
+        user_map = Accounting_List[target_name]
+        if ctx.author.id in user_map:
+            matched_user = True
+            previous_amount = user_map[ctx.author.id]
+            if previous_amount > 0:
+                user_map[ctx.author.id] = 0
+                updated_any = True
+                updated_lines.append(f"- [회계] {target_name}: {format_amount(previous_amount)} -> 0원")
+            else:
+                already_paid_lines.append(f"- [회계] {target_name}: 이미 납부 완료")
+        else:
+            not_registered_lines.append(f"- [회계] {target_name}: 당신은 등록되어 있지 않습니다.")
+
+    if target_name in Subscribing_List:
+        found_any = True
+        user_map = Subscribing_List[target_name]["Users"]
+        if ctx.author.id in user_map:
+            matched_user = True
+            previous_amount = user_map[ctx.author.id]
+            if previous_amount > 0:
+                user_map[ctx.author.id] = 0
+                updated_any = True
+                updated_lines.append(f"- [구독] {target_name}: {format_amount(previous_amount)} -> 0원")
+            else:
+                already_paid_lines.append(f"- [구독] {target_name}: 이미 납부 완료")
+        else:
+            not_registered_lines.append(f"- [구독] {target_name}: 당신은 등록되어 있지 않습니다.")
+
+    if not found_any:
+        await ctx.send(f"'{target_name}' 항목을 찾을 수 없습니다.")
+        return
+
+    if updated_any:
+        lines = [f"'{target_name}' 항목의 납부 처리를 완료했습니다."]
+        lines.extend(updated_lines)
+        if already_paid_lines:
+            lines.append("이미 납부 완료 상태:")
+            lines.extend(already_paid_lines)
+        if not_registered_lines:
+            lines.append("등록되지 않은 항목:")
+            lines.extend(not_registered_lines)
+        await send_report(ctx, "\n".join(lines))
+        return
+
+    if matched_user:
+        lines = [f"'{target_name}' 항목은 이미 납부 완료 상태입니다."]
+        lines.extend(already_paid_lines)
+        await send_report(ctx, "\n".join(lines))
+        return
+
+    lines = [f"'{target_name}' 항목에 당신의 미납 내역이 없습니다."]
+    lines.extend(not_registered_lines)
+    await send_report(ctx, "\n".join(lines))
+
+
+@bot.command(name="show")
+async def show_command(ctx, *, target_name=None):
+    if not target_name:
+        await ctx.send("사용법: `t!show 회계`, `t!show 구독`, `t!show 고깃집`")
+        return
+
+    query = target_name.strip()
+    if not query:
+        await ctx.send("조회할 이름을 입력해 주세요.")
+        return
+
+    lowered_query = query.lower()
+    if lowered_query in ACCOUNTING_KEYWORDS:
+        sections = await build_accounting_report(ctx)
+        await send_report(ctx, "\n\n".join(sections))
+        return
+
+    if lowered_query in SUBSCRIPTION_KEYWORDS:
+        sections = await build_subscription_report(ctx)
+        await send_report(ctx, "\n\n".join(sections))
+        return
+
+    sections = await build_exact_report(ctx, query)
+    if not sections:
+        await ctx.send(f"'{query}' 항목을 찾을 수 없습니다.")
+        return
+
+    await send_report(ctx, "\n\n".join(sections))
+
+
+@bot.command(name="bill")
+async def bill_command(ctx, *, raw_text=None):
+    try:
+        user_id = extract_single_mentioned_user_id(ctx.message)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    if user_id is None:
+        await ctx.send("사용법: `t!bill @UserA`")
+        return
+
+    remember_message_mentions(ctx.message)
+    user_label = await resolve_user_label(user_id, ctx.guild)
+
+    debt_lines = []
+    total_due = 0
+
+    for event_name, user_map in Accounting_List.items():
+        amount = user_map.get(user_id, 0)
+        if amount > 0:
+            total_due += amount
+            debt_lines.append(f"- [회계] {event_name}: {format_amount(amount)}")
+
+    for service_name, service_data in Subscribing_List.items():
+        amount = service_data["Users"].get(user_id, 0)
+        if amount > 0:
+            total_due += amount
+            start_date = parse_date_text(service_data["StartDate"])
+            next_payment_date = calculate_next_payment_date(start_date, service_data["Cycle"])
+            debt_lines.append(
+                f"- [구독] {service_name}: {format_amount(amount)} / 다음 결제일 {format_date(next_payment_date)}"
+            )
+
+    if not debt_lines:
+        await ctx.send(f"{user_label} 님의 미납 내역이 없습니다.")
+        return
+
+    lines = [f"[{user_label}] 미납 요약", f"총 미납: {format_amount(total_due)}"]
+    lines.extend(debt_lines)
+    await send_report(ctx, "\n".join(lines))
+
+
+@bot.command(name="help")
+async def help_command(ctx):
+    embed = discord.Embed(
+        title="Taxman 도움말",
+        description=(
+            "회계, 구독, 납부 내역을 `t!` 접두사로 관리합니다.\n"
+            "데이터는 메모리에만 저장되므로 봇을 재시작하면 초기화됩니다."
+        ),
+        color=discord.Color.blurple(),
+    )
+
+    embed.add_field(
+        name="t!tag / t!t",
+        value=(
+            "예시: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`\n"
+            "이벤트 이름 뒤에 멘션과 각 금액을 나열해 저장합니다."
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="t!subs / t!s",
+        value=(
+            "예시: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`\n"
+            "서비스명, 시작일, 주기, 멘션 목록, 1인당 금액 순서로 입력합니다."
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="t!pay / t!p",
+        value=(
+            "예시: `t!pay 고깃집`\n"
+            "명령을 보낸 본인이 해당 항목에 등록되어 있으면 미납액을 0원으로 바꿉니다."
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="t!show",
+        value=(
+            "예시: `t!show 회계`, `t!show 구독`, `t!show 고깃집`\n"
+            "회계/구독 전체 요약 또는 특정 항목의 상세 내역을 보여 줍니다."
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="t!bill",
+        value=(
+            "예시: `t!bill @UserA`\n"
+            "멘션한 사용자의 회계와 구독 미납액을 모두 합쳐 보여 줍니다."
+        ),
+        inline=False,
+    )
+
+    embed.set_footer(text="오류가 나면 입력 형식부터 확인해 주세요.")
+    await ctx.send(embed=embed)
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send("필수 인자가 부족합니다. `t!help`로 사용법을 확인해 주세요.")
+        return
+
+    if isinstance(error, commands.BadArgument):
+        await ctx.send("입력 형식이 올바르지 않습니다. `t!help`를 확인해 주세요.")
+        return
+
+    if isinstance(error, commands.CommandInvokeError):
+        print(f"명령 실행 오류: {error.original}")
+        await ctx.send("명령 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
+        return
+
+    print(f"알 수 없는 오류: {error}")
+    await ctx.send("알 수 없는 오류가 발생했습니다.")
+
+
+def load_token():
+    env_token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    if env_token:
+        return env_token
+
+    token_path = Path(r"C:\Users\이하승\Desktop\tokens\Taxman_token.txt")
+    if token_path.exists():
+        token_text = token_path.read_text(encoding="utf-8").strip()
+        if token_text:
+            return token_text
+
+    raise RuntimeError(
+        "디스코드 봇 토큰을 찾을 수 없습니다. DISCORD_BOT_TOKEN 환경 변수 또는 "
+        "C:\\Users\\이하승\\Desktop\\tokens\\Taxman_token.txt 파일을 확인해 주세요."
+    )
+
+
+def main():
+    token = load_token()
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as error:
+        print(error)
