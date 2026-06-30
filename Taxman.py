@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 
@@ -28,6 +29,7 @@ bot.add_command = _safe_add_command
 Accounting_List = {}
 Subscribing_List = {}
 resolved_user_cache = {}
+slash_commands_synced = False
 
 DATA_VERSION = 1
 DATA_PATH = Path(os.getenv("TAXMAN_DATA_PATH", "data/taxman_data.json"))
@@ -259,10 +261,21 @@ async def send_report(ctx, text):
         await ctx.send(f"```text\n{chunk}\n```")
 
 
-def remember_message_mentions(message):
-    for mentioned_member in message.mentions:
+async def send_interaction_report(interaction, text):
+    for chunk in split_text_by_limit(text):
+        if not chunk.strip():
+            continue
+        await interaction.followup.send(f"```text\n{chunk}\n```")
+
+
+def remember_users(users):
+    for mentioned_member in users:
         label = getattr(mentioned_member, "display_name", None) or mentioned_member.name
         resolved_user_cache[mentioned_member.id] = label
+
+
+def remember_message_mentions(message):
+    remember_users(message.mentions)
 
 
 async def resolve_user_label(user_id, guild=None):
@@ -374,7 +387,7 @@ def extract_single_mentioned_user_id(message):
     return unique_ids[0]
 
 
-async def build_accounting_report(ctx):
+async def build_accounting_report(guild):
     if not Accounting_List:
         return ["등록된 회계 항목이 없습니다."]
 
@@ -387,7 +400,7 @@ async def build_accounting_report(ctx):
         for user_id, amount in user_map.items():
             if amount > 0:
                 total_due += amount
-                label = await resolve_user_label(user_id, ctx.guild)
+                label = await resolve_user_label(user_id, guild)
                 unpaid_lines.append(f"- {label}: {format_amount(amount)}")
 
         lines.append(f"총 미납: {format_amount(total_due)}")
@@ -402,7 +415,7 @@ async def build_accounting_report(ctx):
     return sections
 
 
-async def build_subscription_report(ctx):
+async def build_subscription_report(guild):
     if not Subscribing_List:
         return ["등록된 구독 항목이 없습니다."]
 
@@ -426,7 +439,7 @@ async def build_subscription_report(ctx):
         for user_id, amount in user_map.items():
             if amount > 0:
                 total_due += amount
-                label = await resolve_user_label(user_id, ctx.guild)
+                label = await resolve_user_label(user_id, guild)
                 unpaid_lines.append(f"- {label}: {format_amount(amount)}")
 
         lines.append(f"총 미납: {format_amount(total_due)}")
@@ -441,7 +454,7 @@ async def build_subscription_report(ctx):
     return sections
 
 
-async def build_exact_report(ctx, target_name):
+async def build_exact_report(guild, target_name):
     sections = []
 
     if target_name in Accounting_List:
@@ -450,7 +463,7 @@ async def build_exact_report(ctx, target_name):
         total_due = 0
 
         for user_id, amount in user_map.items():
-            label = await resolve_user_label(user_id, ctx.guild)
+            label = await resolve_user_label(user_id, guild)
             if amount > 0:
                 total_due += amount
                 status_text = f"미납 {format_amount(amount)}"
@@ -477,7 +490,7 @@ async def build_exact_report(ctx, target_name):
 
         total_due = 0
         for user_id, amount in user_map.items():
-            label = await resolve_user_label(user_id, ctx.guild)
+            label = await resolve_user_label(user_id, guild)
             if amount > 0:
                 total_due += amount
                 status_text = f"미납 {format_amount(amount)}"
@@ -491,60 +504,32 @@ async def build_exact_report(ctx, target_name):
     return sections
 
 
-@bot.event
-async def on_ready():
-    print(f"로그인 완료: {bot.user}")
-    try:
-        await bot.change_presence(activity=discord.Game(name="t!help"))
-    except discord.HTTPException:
-        pass
+async def handle_tag(raw_text, guild, mentioned_users=()):
+    event_name, entries = parse_tag_payload(raw_text)
+    remember_users(mentioned_users)
 
-
-@bot.command(name="tag", aliases=["t"])
-async def tag_command(ctx, *, raw_text=None):
-    if not raw_text:
-        await ctx.send("사용법: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`")
-        return
-
-    try:
-        event_name, entries = parse_tag_payload(raw_text)
-    except InputError as error:
-        await ctx.send(str(error))
-        return
-
-    remember_message_mentions(ctx.message)
     replaced = event_name in Accounting_List
     Accounting_List[event_name] = {user_id: amount for user_id, amount in entries}
-    save_data()
 
     lines = [f"'{event_name}' 태그를 {'수정' if replaced else '저장'}했습니다."]
     for user_id, amount in entries:
-        label = await resolve_user_label(user_id, ctx.guild)
+        label = await resolve_user_label(user_id, guild)
         lines.append(f"- {label}: {format_amount(amount)}")
 
-    await send_report(ctx, "\n".join(lines))
+    save_data()
+    return "\n".join(lines)
 
 
-@bot.command(name="subs", aliases=["s"])
-async def subs_command(ctx, *, raw_text=None):
-    if not raw_text:
-        await ctx.send("사용법: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`")
-        return
+async def handle_subs(raw_text, guild, mentioned_users=()):
+    service_name, start_date, cycle_text, user_ids, amount = parse_subs_payload(raw_text)
+    remember_users(mentioned_users)
 
-    try:
-        service_name, start_date, cycle_text, user_ids, amount = parse_subs_payload(raw_text)
-    except InputError as error:
-        await ctx.send(str(error))
-        return
-
-    remember_message_mentions(ctx.message)
     replaced = service_name in Subscribing_List
     Subscribing_List[service_name] = {
         "Cycle": cycle_text,
         "StartDate": format_date(start_date),
         "Users": {user_id: amount for user_id in user_ids},
     }
-    save_data()
 
     lines = [
         f"'{service_name}' 구독을 {'수정' if replaced else '저장'}했습니다.",
@@ -554,22 +539,17 @@ async def subs_command(ctx, *, raw_text=None):
     ]
 
     for user_id in user_ids:
-        label = await resolve_user_label(user_id, ctx.guild)
+        label = await resolve_user_label(user_id, guild)
         lines.append(f"- {label}: {format_amount(amount)}")
 
-    await send_report(ctx, "\n".join(lines))
+    save_data()
+    return "\n".join(lines)
 
 
-@bot.command(name="pay", aliases=["p"])
-async def pay_command(ctx, *, target_name=None):
-    if not target_name:
-        await ctx.send("사용법: `t!pay 고깃집`")
-        return
-
+def handle_pay(target_name, author_id):
     target_name = target_name.strip()
     if not target_name:
-        await ctx.send("항목 이름을 입력해 주세요.")
-        return
+        raise InputError("항목 이름을 입력해 주세요.")
 
     updated_lines = []
     already_paid_lines = []
@@ -581,11 +561,11 @@ async def pay_command(ctx, *, target_name=None):
     if target_name in Accounting_List:
         found_any = True
         user_map = Accounting_List[target_name]
-        if ctx.author.id in user_map:
+        if author_id in user_map:
             matched_user = True
-            previous_amount = user_map[ctx.author.id]
+            previous_amount = user_map[author_id]
             if previous_amount > 0:
-                user_map[ctx.author.id] = 0
+                user_map[author_id] = 0
                 updated_any = True
                 updated_lines.append(f"- [회계] {target_name}: {format_amount(previous_amount)} -> 0원")
             else:
@@ -596,11 +576,11 @@ async def pay_command(ctx, *, target_name=None):
     if target_name in Subscribing_List:
         found_any = True
         user_map = Subscribing_List[target_name]["Users"]
-        if ctx.author.id in user_map:
+        if author_id in user_map:
             matched_user = True
-            previous_amount = user_map[ctx.author.id]
+            previous_amount = user_map[author_id]
             if previous_amount > 0:
-                user_map[ctx.author.id] = 0
+                user_map[author_id] = 0
                 updated_any = True
                 updated_lines.append(f"- [구독] {target_name}: {format_amount(previous_amount)} -> 0원")
             else:
@@ -609,8 +589,7 @@ async def pay_command(ctx, *, target_name=None):
             not_registered_lines.append(f"- [구독] {target_name}: 당신은 등록되어 있지 않습니다.")
 
     if not found_any:
-        await ctx.send(f"'{target_name}' 항목을 찾을 수 없습니다.")
-        return
+        return f"'{target_name}' 항목을 찾을 수 없습니다."
 
     if updated_any:
         save_data()
@@ -622,64 +601,43 @@ async def pay_command(ctx, *, target_name=None):
         if not_registered_lines:
             lines.append("등록되지 않은 항목:")
             lines.extend(not_registered_lines)
-        await send_report(ctx, "\n".join(lines))
-        return
+        return "\n".join(lines)
 
     if matched_user:
         lines = [f"'{target_name}' 항목은 이미 납부 완료 상태입니다."]
         lines.extend(already_paid_lines)
-        await send_report(ctx, "\n".join(lines))
-        return
+        return "\n".join(lines)
 
     lines = [f"'{target_name}' 항목에 당신의 미납 내역이 없습니다."]
     lines.extend(not_registered_lines)
-    await send_report(ctx, "\n".join(lines))
+    return "\n".join(lines)
 
 
-@bot.command(name="show")
-async def show_command(ctx, *, target_name=None):
-    if not target_name:
-        await ctx.send("사용법: `t!show 회계`, `t!show 구독`, `t!show 고깃집`")
-        return
-
+async def handle_show(target_name, guild):
     query = target_name.strip()
     if not query:
-        await ctx.send("조회할 이름을 입력해 주세요.")
-        return
+        raise InputError("조회할 이름을 입력해 주세요.")
 
     lowered_query = query.lower()
     if lowered_query in ACCOUNTING_KEYWORDS:
-        sections = await build_accounting_report(ctx)
-        await send_report(ctx, "\n\n".join(sections))
-        return
+        sections = await build_accounting_report(guild)
+        return "\n\n".join(sections)
 
     if lowered_query in SUBSCRIPTION_KEYWORDS:
-        sections = await build_subscription_report(ctx)
-        await send_report(ctx, "\n\n".join(sections))
-        return
+        sections = await build_subscription_report(guild)
+        return "\n\n".join(sections)
 
-    sections = await build_exact_report(ctx, query)
+    sections = await build_exact_report(guild, query)
     if not sections:
-        await ctx.send(f"'{query}' 항목을 찾을 수 없습니다.")
-        return
+        return f"'{query}' 항목을 찾을 수 없습니다."
 
-    await send_report(ctx, "\n\n".join(sections))
+    return "\n\n".join(sections)
 
 
-@bot.command(name="bill")
-async def bill_command(ctx, *, raw_text=None):
-    try:
-        user_id = extract_single_mentioned_user_id(ctx.message)
-    except InputError as error:
-        await ctx.send(str(error))
-        return
-
-    if user_id is None:
-        await ctx.send("사용법: `t!bill @UserA`")
-        return
-
-    remember_message_mentions(ctx.message)
-    user_label = await resolve_user_label(user_id, ctx.guild)
+async def handle_bill(user_id, guild, user=None):
+    if user is not None:
+        remember_users([user])
+    user_label = await resolve_user_label(user_id, guild)
 
     debt_lines = []
     total_due = 0
@@ -701,45 +659,201 @@ async def bill_command(ctx, *, raw_text=None):
             )
 
     if not debt_lines:
-        await ctx.send(f"{user_label} 님의 미납 내역이 없습니다.")
-        return
+        return f"{user_label} 님의 미납 내역이 없습니다."
 
     lines = [f"[{user_label}] 미납 요약", f"총 미납: {format_amount(total_due)}"]
     lines.extend(debt_lines)
-    await send_report(ctx, "\n".join(lines))
+    return "\n".join(lines)
 
 
-@bot.command(name="help")
-async def help_command(ctx):
+@bot.event
+async def on_ready():
+    global slash_commands_synced
+
+    print(f"로그인 완료: {bot.user}")
+    try:
+        await bot.change_presence(activity=discord.Game(name="t!help"))
+    except discord.HTTPException:
+        pass
+
+    if not slash_commands_synced:
+        try:
+            synced_commands = await bot.tree.sync()
+            slash_commands_synced = True
+            print(f"슬래시 커맨드 동기화 완료: {len(synced_commands)}개")
+        except discord.HTTPException as error:
+            print(f"슬래시 커맨드 동기화 실패: {error}")
+
+
+@bot.command(name="tag", aliases=["t"])
+async def tag_command(ctx, *, raw_text=None):
+    if not raw_text:
+        await ctx.send("사용법: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`")
+        return
+
+    try:
+        text = await handle_tag(raw_text, ctx.guild, ctx.message.mentions)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    await send_report(ctx, text)
+
+
+@bot.command(name="subs", aliases=["s"])
+async def subs_command(ctx, *, raw_text=None):
+    if not raw_text:
+        await ctx.send("사용법: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`")
+        return
+
+    try:
+        text = await handle_subs(raw_text, ctx.guild, ctx.message.mentions)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    await send_report(ctx, text)
+
+
+@bot.command(name="pay", aliases=["p"])
+async def pay_command(ctx, *, target_name=None):
+    if not target_name:
+        await ctx.send("사용법: `t!pay 고깃집`")
+        return
+
+    try:
+        text = handle_pay(target_name, ctx.author.id)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    await send_report(ctx, text)
+
+
+@bot.command(name="show")
+async def show_command(ctx, *, target_name=None):
+    if not target_name:
+        await ctx.send("사용법: `t!show 회계`, `t!show 구독`, `t!show 고깃집`")
+        return
+
+    try:
+        text = await handle_show(target_name, ctx.guild)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    await send_report(ctx, text)
+
+
+@bot.command(name="bill")
+async def bill_command(ctx, *, raw_text=None):
+    try:
+        user_id = extract_single_mentioned_user_id(ctx.message)
+    except InputError as error:
+        await ctx.send(str(error))
+        return
+
+    if user_id is None:
+        await ctx.send("사용법: `t!bill @UserA`")
+        return
+
+    remember_message_mentions(ctx.message)
+    text = await handle_bill(user_id, ctx.guild)
+    await send_report(ctx, text)
+
+
+@bot.tree.command(name="tag", description="회식/정산 항목을 저장합니다.")
+@app_commands.describe(raw_text="예: 고깃집: @UserA 15600원, @UserB 7800원")
+async def slash_tag(interaction: discord.Interaction, raw_text: str):
+    await interaction.response.defer()
+    try:
+        text = await handle_tag(raw_text, interaction.guild)
+    except InputError as error:
+        await interaction.followup.send(str(error))
+        return
+
+    await send_interaction_report(interaction, text)
+
+
+@bot.tree.command(name="subs", description="반복 구독 항목을 저장합니다.")
+@app_commands.describe(raw_text="예: 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원")
+async def slash_subs(interaction: discord.Interaction, raw_text: str):
+    await interaction.response.defer()
+    try:
+        text = await handle_subs(raw_text, interaction.guild)
+    except InputError as error:
+        await interaction.followup.send(str(error))
+        return
+
+    await send_interaction_report(interaction, text)
+
+
+@bot.tree.command(name="pay", description="내 미납액을 납부 완료로 처리합니다.")
+@app_commands.describe(target_name="납부 처리할 회계/구독 항목 이름")
+async def slash_pay(interaction: discord.Interaction, target_name: str):
+    await interaction.response.defer()
+    try:
+        text = handle_pay(target_name, interaction.user.id)
+    except InputError as error:
+        await interaction.followup.send(str(error))
+        return
+
+    await send_interaction_report(interaction, text)
+
+
+@bot.tree.command(name="show", description="회계/구독 요약 또는 특정 항목을 조회합니다.")
+@app_commands.describe(target_name="회계, 구독, 또는 항목 이름")
+async def slash_show(interaction: discord.Interaction, target_name: str):
+    await interaction.response.defer()
+    try:
+        text = await handle_show(target_name, interaction.guild)
+    except InputError as error:
+        await interaction.followup.send(str(error))
+        return
+
+    await send_interaction_report(interaction, text)
+
+
+@bot.tree.command(name="bill", description="사용자의 전체 미납액을 조회합니다.")
+@app_commands.describe(user="조회할 사용자")
+async def slash_bill(interaction: discord.Interaction, user: discord.User):
+    await interaction.response.defer()
+    text = await handle_bill(user.id, interaction.guild, user)
+    await send_interaction_report(interaction, text)
+
+
+def build_help_embed():
     embed = discord.Embed(
         title="Taxman 도움말",
         description=(
-            "회계, 구독, 납부 내역을 `t!` 접두사로 관리합니다.\n"
+            "회계, 구독, 납부 내역을 `t!` 접두사 또는 `/` 슬래시 커맨드로 관리합니다.\n"
             "데이터는 파일에 저장되므로 봇을 재시작해도 유지됩니다."
         ),
         color=discord.Color.blurple(),
     )
 
     embed.add_field(
-        name="t!tag / t!t",
+        name="t!tag / t!t / /tag",
         value=(
             "예시: `t!tag 고깃집: @UserA 15600원, @UserB 7800원`\n"
+            "슬래시: `/tag raw_text:고깃집: @UserA 15600원, @UserB 7800원`\n"
             "이벤트 이름 뒤에 멘션과 각 금액을 나열해 저장합니다."
         ),
         inline=False,
     )
 
     embed.add_field(
-        name="t!subs / t!s",
+        name="t!subs / t!s / /subs",
         value=(
             "예시: `t!subs 넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`\n"
+            "슬래시: `/subs raw_text:넷플릭스 2026-05-01 30d @UserA, @UserB 7500원`\n"
             "서비스명, 시작일, 주기, 멘션 목록, 1인당 금액 순서로 입력합니다."
         ),
         inline=False,
     )
 
     embed.add_field(
-        name="t!pay / t!p",
+        name="t!pay / t!p / /pay",
         value=(
             "예시: `t!pay 고깃집`\n"
             "명령을 보낸 본인이 해당 항목에 등록되어 있으면 미납액을 0원으로 바꿉니다."
@@ -748,7 +862,7 @@ async def help_command(ctx):
     )
 
     embed.add_field(
-        name="t!show",
+        name="t!show / /show",
         value=(
             "예시: `t!show 회계`, `t!show 구독`, `t!show 고깃집`\n"
             "회계/구독 전체 요약 또는 특정 항목의 상세 내역을 보여 줍니다."
@@ -757,16 +871,26 @@ async def help_command(ctx):
     )
 
     embed.add_field(
-        name="t!bill",
+        name="t!bill / /bill",
         value=(
             "예시: `t!bill @UserA`\n"
-            "멘션한 사용자의 회계와 구독 미납액을 모두 합쳐 보여 줍니다."
+            "멘션하거나 슬래시 옵션으로 선택한 사용자의 회계와 구독 미납액을 모두 합쳐 보여 줍니다."
         ),
         inline=False,
     )
 
     embed.set_footer(text="오류가 나면 입력 형식부터 확인해 주세요.")
-    await ctx.send(embed=embed)
+    return embed
+
+
+@bot.tree.command(name="help", description="Taxman 사용법을 보여 줍니다.")
+async def slash_help(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=build_help_embed())
+
+
+@bot.command(name="help")
+async def help_command(ctx):
+    await ctx.send(embed=build_help_embed())
 
 
 @bot.event
@@ -789,6 +913,18 @@ async def on_command_error(ctx, error):
 
     print(f"알 수 없는 오류: {error}")
     await ctx.send("알 수 없는 오류가 발생했습니다.")
+
+
+@bot.tree.error
+async def on_app_command_error(interaction, error):
+    print(f"슬래시 명령 오류: {error}")
+    message = "명령 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+
+    if interaction.response.is_done():
+        await interaction.followup.send(message)
+        return
+
+    await interaction.response.send_message(message)
 
 
 def load_token():
