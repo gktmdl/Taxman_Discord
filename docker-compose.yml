@@ -7,3 +7,5 @@ services:
     restart: unless-stopped
     env_file:
       - .apikey
+    volumes:
+      - ./data:/workspace/data
